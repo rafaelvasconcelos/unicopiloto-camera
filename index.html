@@ -328,7 +328,7 @@ async function relayFetch(path, options = {}) {
 
 // Pergunta ao UNICopiloto, que responde a partir das aulas e materiais importados.
 async function askCopiloto(question) {
-  const body = { pergunta: `Resolva esta questão, indique a alternativa correta e explique por quê:\n\n${question}`.slice(0, PERGUNTA_MAX) };
+  const body = { pergunta: `Resolva esta questão. Comece a resposta com "Alternativa correta: X)" e depois explique por quê.\n\n${question}`.slice(0, PERGUNTA_MAX) };
   if (store.discipline) body.discipline_id = Number(store.discipline);
   const r = await relayFetch("relay/perguntar", { method: "POST", body: JSON.stringify(body) });
   const sources = (r.fontes || []).map((f, i) => `[${i + 1}] ${f.rotulo}`).join("\n");
