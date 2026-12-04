@@ -69,8 +69,6 @@
   <div id="relayBox" class="hidden">
     <label for="pin" style="margin-top:12px">PIN do servidor no Mac (arquivo pin.txt)</label>
     <input type="password" id="pin" inputmode="numeric" autocomplete="off">
-    <label for="discipline" style="margin-top:12px">Disciplina onde procurar a resposta</label>
-    <select id="discipline"><option value="">Todas</option></select>
     <div class="muted" id="relayNote" style="margin-top:8px"></div>
   </div>
   <div class="row">
@@ -82,6 +80,11 @@
 <section class="cam">
   <video id="video" playsinline muted autoplay></video>
   <div id="status">Toque em Iniciar para abrir a câmera</div>
+</section>
+
+<section class="card">
+  <label for="discipline">Buscar a resposta em</label>
+  <select id="discipline"><option value="">Todas as disciplinas</option></select>
 </section>
 
 <section class="card">
@@ -387,8 +390,9 @@ async function loadDisciplines() {
   if (!store.pin) { note.textContent = "Informe o PIN para usar o UNICopiloto."; return; }
   try {
     const list = await relayFetch("relay/disciplinas");
-    $("discipline").replaceChildren(new Option("Todas", ""), ...list.map((d) => new Option(d.nome, d.id)));
+    $("discipline").replaceChildren(new Option("Todas as disciplinas", ""), ...list.map((d) => new Option(d.nome, d.id)));
     $("discipline").value = store.discipline;
+    if ($("discipline").value !== store.discipline) { store.discipline = ""; $("discipline").value = ""; }
     note.textContent = "Conectado ao UNICopiloto.";
   } catch (err) {
     note.textContent = err.message;
@@ -458,7 +462,6 @@ $("btnSaveKey").onclick = async () => {
   store.key = $("key").value.trim();
   store.model = $("model").value.trim();
   if (!relay) { toggleSettings(false); return; }
-  store.discipline = $("discipline").value;
   if ($("pin").value.trim() !== store.pin) { store.pin = $("pin").value.trim(); await loadDisciplines(); }
   if (!store.pin || !$("relayNote").textContent.startsWith("Conectado")) return;   // mantém Ajustes aberto
   toggleSettings(false);
@@ -468,6 +471,8 @@ $("btnClearHistory").onclick = () => { store.history = []; renderHistory(); };
 document.addEventListener("visibilitychange", () => {
   if (running && !document.hidden && !wakeLock) keepAwake();
 });
+// A troca de disciplina vale na hora, a partir da próxima questão lida.
+$("discipline").onchange = (e) => { store.discipline = e.target.value; };
 $("zoom").oninput = (e) => { store.zoom = parseFloat(e.target.value); applyZoom(); };
 
 renderHistory();
