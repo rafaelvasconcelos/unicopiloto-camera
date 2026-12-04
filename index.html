@@ -335,6 +335,11 @@ async function askCopiloto(question) {
   return r.resposta + (sources ? `\n\nFontes:\n${sources}` : "");
 }
 
+// Avisa o visor do ESP32 do que está acontecendo. Se falhar, o app segue normalmente.
+function tellDisplay(estado) {
+  relayFetch("relay/estado", { method: "POST", body: JSON.stringify({ estado }) }).catch(() => {});
+}
+
 // Lê o quadro atual. forced = pedido manual: responde mesmo que a questão seja a mesma.
 async function read(forced) {
   if (busy || video.readyState < 2) return;
@@ -342,6 +347,7 @@ async function read(forced) {
   lastCallAt = Date.now();
   $("btnNow").disabled = true;
   setStatus("Lendo a questão…");
+  tellDisplay("lendo");          // tira a resposta antiga do visor assim que a questão muda
   const answer = $("answer");
   const show = (text) => { answer.classList.remove("muted"); answer.textContent = text; };
 
@@ -353,10 +359,10 @@ async function read(forced) {
 
     const seen = await vision(TRANSCRIBE, hint, dataUrl);
 
-    if (seen.refused) { setStatus("O modelo não leu este quadro.", true); return; }
-    if (seen.verdict === "NADA") { setStatus("Nenhuma questão legível. Ajuste o enquadramento."); return; }
-    if (seen.verdict === "IGUAL") { setStatus("Mesma questão. Aguardando mudar…"); return; }
-    if (!seen.text) return;
+    if (seen.refused) { tellDisplay("erro"); setStatus("O modelo não leu este quadro.", true); return; }
+    if (seen.verdict === "NADA") { tellDisplay("sem_questao"); setStatus("Nenhuma questão legível. Ajuste o enquadramento."); return; }
+    if (seen.verdict === "IGUAL") { tellDisplay("igual"); setStatus("Mesma questão. Aguardando mudar…"); return; }
+    if (!seen.text) { tellDisplay("sem_questao"); return; }
 
     lastQuestion = seen.text.slice(0, 300);
     show(`Questão lida:\n${seen.text}\n\nBuscando a resposta nas suas aulas…`);
@@ -369,6 +375,8 @@ async function read(forced) {
   } catch (err) {
     console.error(err);
     setStatus(describeError(err), true);
+    // Erro na busca já é mostrado pelo servidor; aqui cobre falhas antes dela (leitura da imagem).
+    if (!$("answer").textContent.includes("Buscando a resposta")) tellDisplay("erro");
   } finally {
     busy = false;
     $("btnNow").disabled = !running;
