@@ -2,8 +2,8 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<!-- Só carrega arquivos do próprio app e só se comunica com a API da OpenAI. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src https://api.openai.com">
+<!-- Só carrega arquivos do próprio app e só se comunica com o servidor do app e com a API da OpenAI. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https://api.openai.com">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -45,7 +45,7 @@
   .error { color: var(--danger); }
   .hidden { display: none !important; }
   label { display: block; font-size: 15px; color: var(--muted); margin-bottom: 6px; }
-  input[type=password], input[type=text] { width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--line);
+  input[type=password], input[type=text], select { width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text); font: inherit; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
   .row button { flex: 1; padding: 12px; font-size: 16px; }
@@ -66,6 +66,13 @@
   <input type="password" id="key" placeholder="sk-..." autocomplete="off" autocapitalize="off" spellcheck="false">
   <label for="model" style="margin-top:12px">Modelo</label>
   <input type="text" id="model" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div id="relayBox" class="hidden">
+    <label for="pin" style="margin-top:12px">PIN do servidor no Mac (arquivo pin.txt)</label>
+    <input type="password" id="pin" inputmode="numeric" autocomplete="off">
+    <label for="discipline" style="margin-top:12px">Disciplina onde procurar a resposta</label>
+    <select id="discipline"><option value="">Todas</option></select>
+    <div class="muted" id="relayNote" style="margin-top:8px"></div>
+  </div>
   <div class="row">
     <button class="ghost" id="btnClearHistory">Apagar histórico</button>
     <button class="primary" id="btnSaveKey">Salvar</button>
@@ -135,12 +142,35 @@ Regras:
 - Se parte da questão estiver cortada, responda o que for possível e diga o que ficou fora do quadro.
 - Se não tiver certeza entre alternativas, diga isso e explique a dúvida.`;
 
+// Usado quando a resposta vem do UNICopiloto: o modelo só lê a questão, não resolve.
+const TRANSCRIBE = `Você transcreve questões de estudo a partir de uma imagem.
+A imagem é um quadro da câmera do celular apontada para a tela de um computador. Pode haver reflexos, moiré e distorção; leia com cuidado.
+
+Antes de responder, decida:
+- Se não houver nenhuma questão legível na imagem, responda somente a palavra NADA.
+- Se a mensagem do usuário indicar uma questão já lida e a imagem mostrar essa mesma questão, responda somente a palavra IGUAL.
+
+Caso contrário, transcreva fielmente a questão: o enunciado completo e todas as alternativas, cada uma em uma linha com sua letra. Não resolva e não comente.
+
+Regras:
+- Texto simples, sem Markdown e sem LaTeX. Use símbolos Unicode em fórmulas (x², √, ≤, π, →).
+- Descreva entre colchetes, em uma ou duas linhas, o conteúdo de figuras, gráficos e tabelas necessários para resolver.
+- Se houver mais de uma questão, transcreva apenas a que estiver mais completa e centralizada.
+- Ignore menus, botões e o resto da interface.`;
+
+const PERGUNTA_MAX = 4000;      // limite do campo "pergunta" na API do UNICopiloto
+const RELAY_TIMEOUT_MS = 160000;// a resposta do UNICopiloto pode levar mais de 30 s
+
 const $ = (id) => document.getElementById(id);
 const store = {
   get key() { return localStorage.getItem("apiKey") || ""; },
   set key(v) { localStorage.setItem("apiKey", v); },
   get model() { return localStorage.getItem("model") || DEFAULT_MODEL; },
   set model(v) { localStorage.setItem("model", v || DEFAULT_MODEL); },
+  get pin() { return localStorage.getItem("pin") || ""; },
+  set pin(v) { localStorage.setItem("pin", v); },
+  get discipline() { return localStorage.getItem("discipline") || ""; },
+  set discipline(v) { localStorage.setItem("discipline", v); },
   get zoom() { return Math.min(5, Math.max(1, parseFloat(localStorage.getItem("zoom")) || 1)); },
   set zoom(v) { localStorage.setItem("zoom", String(v)); },
   get history() { try { return JSON.parse(localStorage.getItem("history")) || []; } catch { return []; } },
@@ -154,7 +184,8 @@ const sigCtx = sigCanvas.getContext("2d", { willReadFrequently: true });
 
 let running = false, busy = false, timer = null, wakeLock = null;
 let prevSig = null, lastSentSig = null, stableTicks = 0, lastCallAt = 0;
-let lastQuestion = "";   // início da última resposta, para o modelo reconhecer questão repetida
+let lastQuestion = "";   // última questão lida, para o modelo reconhecer questão repetida
+let relay = false;       // true quando o app foi aberto pelo servidor do Mac, que repassa ao UNICopiloto
 
 function setStatus(text, isError = false) {
   $("status").textContent = text;
@@ -178,7 +209,7 @@ function renderHistory() {
 
 function toggleSettings(show) {
   $("settings").classList.toggle("hidden", !show);
-  if (show) { $("key").value = store.key; $("model").value = store.model; }
+  if (show) { $("key").value = store.key; $("model").value = store.model; $("pin").value = store.pin; }
 }
 
 // Região central do vídeo que o zoom deixa visível: [x, y, largura, altura].
@@ -253,12 +284,80 @@ function describeError(err) {
   if (err instanceof OpenAI.NotFoundError) return `Modelo "${store.model}" não encontrado. Confira em Ajustes.`;
   if (err instanceof OpenAI.RateLimitError) return "Limite de uso ou saldo esgotado na conta da OpenAI.";
   if (err instanceof OpenAI.APIConnectionError) return "Sem conexão com a API. Verifique a internet.";
+  if (err?.name === "TimeoutError") return "O UNICopiloto demorou demais para responder.";
+  if (err instanceof TypeError) return "Sem conexão com o servidor no Mac.";
   if (err instanceof OpenAI.APIError) return `Erro da API (${err.status ?? "?"}): ${err.message}`;
   return "Erro: " + (err?.message || err);
 }
 
 const SENTINEL = /^(IGUAL|NADA)\b/i;
 const couldBeSentinel = (t) => t.length < 5 && ["IGUAL", "NADA"].some((s) => s.startsWith(t.toUpperCase()));
+
+// Envia o quadro ao modelo de visão da OpenAI. onText recebe o texto parcial, já sem IGUAL/NADA.
+async function vision(system, hint, dataUrl, onText) {
+  // A chave fica no aparelho do usuário; por isso a chamada sai direto do navegador.
+  const client = new OpenAI({ apiKey: store.key, dangerouslyAllowBrowser: true });
+  const stream = await client.chat.completions.create({
+    model: store.model,
+    stream: true,
+    messages: [
+      { role: "system", content: system },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: hint },
+          { type: "image_url", image_url: { url: dataUrl, detail: "high" } },
+        ],
+      },
+    ],
+  });
+
+  let text = "", finish = null, refusal = "", shown = false;
+  for await (const chunk of stream) {
+    const choice = chunk.choices?.[0];
+    if (!choice) continue;
+    if (choice.delta?.refusal) refusal += choice.delta.refusal;
+    if (choice.delta?.content) {
+      text += choice.delta.content;
+      const t = text.trimStart();
+      // Só mostra o texto quando ficar claro que não é IGUAL nem NADA.
+      if (!shown && (couldBeSentinel(t) || SENTINEL.test(t))) continue;
+      shown = true;
+      onText?.(text);
+    }
+    if (choice.finish_reason) finish = choice.finish_reason;
+  }
+  text = text.trim();
+  return {
+    text,
+    verdict: SENTINEL.exec(text)?.[1].toUpperCase() ?? null,
+    refused: Boolean(refusal) || finish === "content_filter",
+    truncated: finish === "length",
+  };
+}
+
+async function relayFetch(path, options = {}) {
+  const r = await fetch(path, {
+    ...options,
+    headers: { "X-Pin": store.pin, "Content-Type": "application/json", ...options.headers },
+    signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const detail = typeof body.detail === "string" ? body.detail : "pedido recusado pelo UNICopiloto";
+    throw new Error(`${detail} (${r.status})`);
+  }
+  return body;
+}
+
+// Pergunta ao UNICopiloto, que responde a partir das aulas e materiais importados.
+async function askCopiloto(question) {
+  const body = { pergunta: `Resolva esta questão, indique a alternativa correta e explique por quê:\n\n${question}`.slice(0, PERGUNTA_MAX) };
+  if (store.discipline) body.discipline_id = Number(store.discipline);
+  const r = await relayFetch("relay/perguntar", { method: "POST", body: JSON.stringify(body) });
+  const sources = (r.fontes || []).map((f, i) => `[${i + 1}] ${f.rotulo}`).join("\n");
+  return r.resposta + (sources ? `\n\nFontes:\n${sources}` : "");
+}
 
 // Lê o quadro atual. forced = pedido manual: responde mesmo que a questão seja a mesma.
 async function read(forced) {
@@ -268,66 +367,63 @@ async function read(forced) {
   $("btnNow").disabled = true;
   setStatus("Lendo a questão…");
   const answer = $("answer");
+  const show = (text) => { answer.classList.remove("muted"); answer.textContent = text; };
 
   try {
     const dataUrl = grabFrame();
     const hint = !forced && lastQuestion
-      ? `Questão já respondida:\n${lastQuestion}\n\nSe a imagem mostrar essa mesma questão, responda somente IGUAL.`
-      : "Resolva a(s) questão(ões) desta imagem.";
+      ? `Questão já lida:\n${lastQuestion}\n\nSe a imagem mostrar essa mesma questão, responda somente IGUAL.`
+      : relay ? "Transcreva a questão desta imagem." : "Resolva a(s) questão(ões) desta imagem.";
 
-    // A chave fica no aparelho do usuário; por isso a chamada sai direto do navegador.
-    const client = new OpenAI({ apiKey: store.key, dangerouslyAllowBrowser: true });
-    const stream = await client.chat.completions.create({
-      model: store.model,
-      stream: true,
-      messages: [
-        { role: "system", content: SYSTEM },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: hint },
-            { type: "image_url", image_url: { url: dataUrl, detail: "high" } },
-          ],
-        },
-      ],
-    });
+    // Com o servidor do Mac, a OpenAI só lê a questão e o UNICopiloto responde.
+    // Sem ele, a OpenAI lê e responde.
+    const seen = await vision(relay ? TRANSCRIBE : SYSTEM, hint, dataUrl, relay ? null : show);
 
-    let text = "", finish = null, refusal = "", shown = false;
-    for await (const chunk of stream) {
-      const choice = chunk.choices?.[0];
-      if (!choice) continue;
-      if (choice.delta?.refusal) refusal += choice.delta.refusal;
-      if (choice.delta?.content) {
-        text += choice.delta.content;
-        const t = text.trimStart();
-        // Só troca a resposta na tela quando ficar claro que não é IGUAL nem NADA.
-        if (!shown && (couldBeSentinel(t) || SENTINEL.test(t))) continue;
-        shown = true;
-        answer.classList.remove("muted");
-        answer.textContent = text;
-      }
-      if (choice.finish_reason) finish = choice.finish_reason;
+    if (seen.refused) { setStatus("O modelo não leu este quadro.", true); return; }
+    if (seen.verdict === "NADA") { setStatus("Nenhuma questão legível. Ajuste o enquadramento."); return; }
+    if (seen.verdict === "IGUAL") { setStatus("Mesma questão. Aguardando mudar…"); return; }
+    if (!seen.text) return;
+
+    lastQuestion = seen.text.slice(0, 300);
+    let result = seen.text;
+    if (relay) {
+      show(`Questão lida:\n${seen.text}\n\nBuscando a resposta nas suas aulas…`);
+      setStatus("Buscando a resposta nas suas aulas…");
+      result = `${await askCopiloto(seen.text)}\n\nQuestão lida:\n${seen.text}`;
+      show(result);
     }
-
-    const verdict = SENTINEL.exec(text.trim())?.[1].toUpperCase();
-    if (refusal || finish === "content_filter") {
-      setStatus("O modelo não respondeu a este quadro.", true);
-    } else if (verdict === "NADA") {
-      setStatus("Nenhuma questão legível. Ajuste o enquadramento.");
-    } else if (verdict === "IGUAL") {
-      setStatus("Mesma questão. Aguardando mudar…");
-    } else if (text.trim()) {
-      lastQuestion = text.trim().slice(0, 300);
-      store.history = [{ at: Date.now(), text: text.trim() }, ...store.history];
-      renderHistory();
-      setStatus(finish === "length" ? "Resposta cortada por ser longa demais." : "Respondido. Aguardando a questão mudar…");
-    }
+    store.history = [{ at: Date.now(), text: result }, ...store.history];
+    renderHistory();
+    setStatus(seen.truncated ? "Leitura cortada por ser longa demais." : "Respondido. Aguardando a questão mudar…");
   } catch (err) {
     console.error(err);
     setStatus(describeError(err), true);
   } finally {
     busy = false;
     $("btnNow").disabled = !running;
+  }
+}
+
+// Descobre se o app foi aberto pelo servidor do Mac e, se foi, carrega as disciplinas.
+async function detectRelay() {
+  try {
+    const r = await fetch("relay/ping", { signal: AbortSignal.timeout(4000) });
+    relay = r.ok && (await r.json()).relay === true;
+  } catch { relay = false; }
+  $("relayBox").classList.toggle("hidden", !relay);
+  if (relay) await loadDisciplines();
+}
+
+async function loadDisciplines() {
+  const note = $("relayNote");
+  if (!store.pin) { note.textContent = "Informe o PIN para usar o UNICopiloto."; return; }
+  try {
+    const list = await relayFetch("relay/disciplinas");
+    $("discipline").replaceChildren(new Option("Todas", ""), ...list.map((d) => new Option(d.nome, d.id)));
+    $("discipline").value = store.discipline;
+    note.textContent = "Conectado ao UNICopiloto.";
+  } catch (err) {
+    note.textContent = err.message;
   }
 }
 
@@ -389,9 +485,14 @@ function stop() {
 $("btnToggle").onclick = () => (running ? stop() : start());
 $("btnNow").onclick = () => { if (running) { lastSentSig = prevSig; read(true); } };
 $("btnSettings").onclick = () => toggleSettings($("settings").classList.contains("hidden"));
-$("btnSaveKey").onclick = () => {
+$("btnSaveKey").onclick = async () => {
   store.key = $("key").value.trim();
   store.model = $("model").value.trim();
+  if (relay) {
+    store.discipline = $("discipline").value;
+    if ($("pin").value.trim() !== store.pin) { store.pin = $("pin").value.trim(); await loadDisciplines(); }
+    if (!store.pin || !$("relayNote").textContent.startsWith("Conectado")) return;   // mantém Ajustes aberto
+  }
   toggleSettings(false);
   if (store.key) start();
 };
@@ -404,7 +505,8 @@ $("zoom").oninput = (e) => { store.zoom = parseFloat(e.target.value); applyZoom(
 renderHistory();
 applyZoom();
 // Com a chave já salva, abre a câmera sozinho, sem precisar tocar em nada.
-if (store.key) start(); else toggleSettings(true);
+await detectRelay();
+if (store.key && (!relay || store.pin)) start(); else toggleSettings(true);
 </script>
 </body>
 </html>
