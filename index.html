@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Unicopiloto">
+<meta name="theme-color" content="#0f1115">
+<link rel="manifest" href="manifest.json">
+<title>Unicopiloto</title>
+<style>
+  :root {
+    --bg: #0f1115; --card: #1a1d24; --line: #2a2e38; --text: #eceef2;
+    --muted: #9097a5; --accent: #4f8cff; --danger: #ff6b6b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 17px/1.5 -apple-system, system-ui, sans-serif; }
+  body { padding: calc(env(safe-area-inset-top) + 12px) 16px
+    calc(env(safe-area-inset-bottom) + 110px); max-width: 640px; margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  button { font: inherit; color: inherit; border: 0; border-radius: 14px; cursor: pointer; }
+  .ghost { background: var(--card); padding: 8px 14px; font-size: 15px; }
+  .primary { background: var(--accent); color: #fff; font-weight: 600; padding: 16px; font-size: 18px; }
+  button:disabled { opacity: .5; }
+  .bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 16px
+    calc(env(safe-area-inset-bottom) + 12px); background: linear-gradient(transparent, var(--bg) 30%); }
+  .bar > div { max-width: 640px; margin: 0 auto; display: flex; gap: 8px; }
+  .bar .primary { flex: 2; }
+  .bar .ghost { flex: 1; padding: 16px 8px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+  .cam { position: relative; margin-bottom: 12px; border-radius: 16px; overflow: hidden; background: #000; min-height: 120px; }
+  video { width: 100%; display: block; }
+  #status { position: absolute; left: 8px; bottom: 8px; right: 8px; text-align: center; font-size: 14px;
+    background: rgba(0,0,0,.6); border-radius: 10px; padding: 6px 10px; }
+  #answer { white-space: pre-wrap; word-wrap: break-word; }
+  .muted { color: var(--muted); font-size: 15px; }
+  .error { color: var(--danger); }
+  .hidden { display: none !important; }
+  label { display: block; font-size: 15px; color: var(--muted); margin-bottom: 6px; }
+  input[type=password], input[type=text] { width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); font: inherit; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  .row button { flex: 1; padding: 12px; font-size: 16px; }
+  details { border-top: 1px solid var(--line); padding: 10px 0; }
+  details:first-of-type { border-top: 0; }
+  summary { color: var(--muted); font-size: 15px; }
+  details div { white-space: pre-wrap; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Unicopiloto</h1>
+  <button class="ghost" id="btnSettings">Ajustes</button>
+</header>
+
+<section class="card hidden" id="settings">
+  <label for="key">Chave da API da OpenAI (fica salva só neste aparelho)</label>
+  <input type="password" id="key" placeholder="sk-..." autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label for="model" style="margin-top:12px">Modelo</label>
+  <input type="text" id="model" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div class="row">
+    <button class="ghost" id="btnClearHistory">Apagar histórico</button>
+    <button class="primary" id="btnSaveKey">Salvar</button>
+  </div>
+</section>
+
+<section class="cam">
+  <video id="video" playsinline muted autoplay></video>
+  <div id="status">Toque em Iniciar para abrir a câmera</div>
+</section>
+
+<section class="card">
+  <div id="answer" class="muted">Aponte a câmera para a questão na tela e mantenha o celular parado. A resposta aparece aqui e é refeita sozinha quando a questão mudar.</div>
+</section>
+
+<section id="historyBox" class="card hidden">
+  <div class="muted" style="margin-bottom:6px">Histórico</div>
+  <div id="history"></div>
+</section>
+
+<div class="bar"><div>
+  <button class="primary" id="btnToggle">Iniciar</button>
+  <button class="ghost" id="btnNow" disabled>Ler agora</button>
+</div></div>
+
+<script type="module">
+import OpenAI from "https://esm.sh/openai@7.69.0";
+
+const DEFAULT_MODEL = "gpt-6.2-astra";
+const MAX_SIDE = 2000;        // lado maior do quadro enviado, em pixels
+const HISTORY_MAX = 30;
+
+// Detecção de mudança, feita no aparelho para não chamar a API a cada quadro.
+const TICK_MS = 500;          // intervalo entre amostras da câmera
+const SIG_W = 96, SIG_H = 54; // miniatura usada para comparar quadros
+const PIXEL_DELTA = 10;       // diferença de brilho (0–255) para um ponto contar como alterado
+const MOVING_FRACTION = 0.03; // acima disso entre duas amostras = câmera ou tela em movimento
+const CHANGED_FRACTION = 0.03;// acima disso em relação ao último quadro lido = questão nova
+const STABLE_TICKS = 3;       // amostras paradas seguidas antes de ler (1,5 s)
+const MIN_GAP_MS = 3000;      // intervalo mínimo entre chamadas automáticas
+
+const SYSTEM = `Você é um tutor que ajuda um estudante a resolver questões de estudo.
+A imagem é um quadro da câmera do celular apontada para a tela de um computador. Pode haver reflexos, moiré e distorção; leia com cuidado, inclusive fórmulas, gráficos, tabelas e figuras.
+
+Antes de responder, decida:
+- Se não houver nenhuma questão legível na imagem, responda somente a palavra NADA.
+- Se a mensagem do usuário indicar uma questão já respondida e a imagem mostrar essa mesma questão, responda somente a palavra IGUAL.
+
+Caso contrário, para cada questão visível, responda neste formato:
+
+Questão: <primeiras 10 a 15 palavras do enunciado>
+Resposta: <letra e texto da alternativa correta; em questões abertas, a resposta final>
+Por quê: <explicação curta, de 2 a 5 linhas, com o raciocínio ou as contas essenciais>
+
+Regras:
+- Responda em português do Brasil.
+- Escreva texto simples, sem Markdown e sem LaTeX. Use símbolos Unicode em fórmulas (x², √, ≤, π, →).
+- Se parte da questão estiver cortada, responda o que for possível e diga o que ficou fora do quadro.
+- Se não tiver certeza entre alternativas, diga isso e explique a dúvida.`;
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get key() { return localStorage.getItem("apiKey") || ""; },
+  set key(v) { localStorage.setItem("apiKey", v); },
+  get model() { return localStorage.getItem("model") || DEFAULT_MODEL; },
+  set model(v) { localStorage.setItem("model", v || DEFAULT_MODEL); },
+  get history() { try { return JSON.parse(localStorage.getItem("history")) || []; } catch { return []; } },
+  set history(v) { localStorage.setItem("history", JSON.stringify(v.slice(0, HISTORY_MAX))); },
+};
+
+const video = $("video");
+const sigCanvas = document.createElement("canvas");
+sigCanvas.width = SIG_W; sigCanvas.height = SIG_H;
+const sigCtx = sigCanvas.getContext("2d", { willReadFrequently: true });
+
+let running = false, busy = false, timer = null, wakeLock = null;
+let prevSig = null, lastSentSig = null, stableTicks = 0, lastCallAt = 0;
+let lastQuestion = "";   // início da última resposta, para o modelo reconhecer questão repetida
+
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", isError);
+}
+
+function renderHistory() {
+  const items = store.history;
+  $("historyBox").classList.toggle("hidden", items.length === 0);
+  $("history").replaceChildren(...items.map((h) => {
+    const d = document.createElement("details");
+    const s = document.createElement("summary");
+    s.textContent = new Date(h.at).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })
+      + " · " + h.text.split("\n")[0].slice(0, 60);
+    const body = document.createElement("div");
+    body.textContent = h.text;
+    d.append(s, body);
+    return d;
+  }));
+}
+
+function toggleSettings(show) {
+  $("settings").classList.toggle("hidden", !show);
+  if (show) { $("key").value = store.key; $("model").value = store.model; }
+}
+
+// Miniatura em tons de cinza, com o brilho médio removido (compensa a exposição automática).
+function signature() {
+  sigCtx.drawImage(video, 0, 0, SIG_W, SIG_H);
+  const px = sigCtx.getImageData(0, 0, SIG_W, SIG_H).data;
+  const sig = new Float32Array(SIG_W * SIG_H);
+  let sum = 0;
+  for (let i = 0; i < sig.length; i++) {
+    sig[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+    sum += sig[i];
+  }
+  const mean = sum / sig.length;
+  for (let i = 0; i < sig.length; i++) sig[i] -= mean;
+  return sig;
+}
+
+function changedFraction(a, b) {
+  let n = 0;
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > PIXEL_DELTA) n++;
+  return n / a.length;
+}
+
+function grabFrame() {
+  const scale = Math.min(1, MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(video.videoWidth * scale);
+  canvas.height = Math.round(video.videoHeight * scale);
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.88);
+}
+
+function describeError(err) {
+  if (err instanceof OpenAI.AuthenticationError) return "Chave da API inválida. Confira em Ajustes.";
+  if (err instanceof OpenAI.PermissionDeniedError) return "Esta chave não tem permissão para usar o modelo.";
+  if (err instanceof OpenAI.NotFoundError) return `Modelo "${store.model}" não encontrado. Confira em Ajustes.`;
+  if (err instanceof OpenAI.RateLimitError) return "Limite de uso ou saldo esgotado na conta da OpenAI.";
+  if (err instanceof OpenAI.APIConnectionError) return "Sem conexão com a API. Verifique a internet.";
+  if (err instanceof OpenAI.APIError) return `Erro da API (${err.status ?? "?"}): ${err.message}`;
+  return "Erro: " + (err?.message || err);
+}
+
+const SENTINEL = /^(IGUAL|NADA)\b/i;
+const couldBeSentinel = (t) => t.length < 5 && ["IGUAL", "NADA"].some((s) => s.startsWith(t.toUpperCase()));
+
+// Lê o quadro atual. forced = pedido manual: responde mesmo que a questão seja a mesma.
+async function read(forced) {
+  if (busy || video.readyState < 2) return;
+  busy = true;
+  lastCallAt = Date.now();
+  $("btnNow").disabled = true;
+  setStatus("Lendo a questão…");
+  const answer = $("answer");
+
+  try {
+    const dataUrl = grabFrame();
+    const hint = !forced && lastQuestion
+      ? `Questão já respondida:\n${lastQuestion}\n\nSe a imagem mostrar essa mesma questão, responda somente IGUAL.`
+      : "Resolva a(s) questão(ões) desta imagem.";
+
+    // A chave fica no aparelho do usuário; por isso a chamada sai direto do navegador.
+    const client = new OpenAI({ apiKey: store.key, dangerouslyAllowBrowser: true });
+    const stream = await client.chat.completions.create({
+      model: store.model,
+      stream: true,
+      messages: [
+        { role: "system", content: SYSTEM },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: hint },
+            { type: "image_url", image_url: { url: dataUrl, detail: "high" } },
+          ],
+        },
+      ],
+    });
+
+    let text = "", finish = null, refusal = "", shown = false;
+    for await (const chunk of stream) {
+      const choice = chunk.choices?.[0];
+      if (!choice) continue;
+      if (choice.delta?.refusal) refusal += choice.delta.refusal;
+      if (choice.delta?.content) {
+        text += choice.delta.content;
+        const t = text.trimStart();
+        // Só troca a resposta na tela quando ficar claro que não é IGUAL nem NADA.
+        if (!shown && (couldBeSentinel(t) || SENTINEL.test(t))) continue;
+        shown = true;
+        answer.classList.remove("muted");
+        answer.textContent = text;
+      }
+      if (choice.finish_reason) finish = choice.finish_reason;
+    }
+
+    const verdict = SENTINEL.exec(text.trim())?.[1].toUpperCase();
+    if (refusal || finish === "content_filter") {
+      setStatus("O modelo não respondeu a este quadro.", true);
+    } else if (verdict === "NADA") {
+      setStatus("Nenhuma questão legível. Ajuste o enquadramento.");
+    } else if (verdict === "IGUAL") {
+      setStatus("Mesma questão. Aguardando mudar…");
+    } else if (text.trim()) {
+      lastQuestion = text.trim().slice(0, 300);
+      store.history = [{ at: Date.now(), text: text.trim() }, ...store.history];
+      renderHistory();
+      setStatus(finish === "length" ? "Resposta cortada por ser longa demais." : "Respondido. Aguardando a questão mudar…");
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(describeError(err), true);
+  } finally {
+    busy = false;
+    $("btnNow").disabled = !running;
+  }
+}
+
+function tick() {
+  if (!running || video.readyState < 2 || document.hidden) return;
+  const sig = signature();
+  const moving = prevSig ? changedFraction(sig, prevSig) > MOVING_FRACTION : true;
+  prevSig = sig;
+  stableTicks = moving ? 0 : stableTicks + 1;
+  if (busy) return;
+  if (moving) { setStatus("Movimento… mantenha o celular parado"); return; }
+  if (stableTicks < STABLE_TICKS || Date.now() - lastCallAt < MIN_GAP_MS) return;
+  if (!lastSentSig || changedFraction(sig, lastSentSig) > CHANGED_FRACTION) {
+    lastSentSig = sig;
+    read(false);
+  }
+}
+
+async function start() {
+  if (!store.key) { toggleSettings(true); $("key").focus(); return; }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setStatus("A câmera ao vivo exige abrir o app por https://", true);
+    return;
+  }
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+    await video.play();
+  } catch (err) {
+    setStatus(err.name === "NotAllowedError"
+      ? "Permissão da câmera negada. Libere em Ajustes do iPhone → Safari → Câmera."
+      : "Não foi possível abrir a câmera: " + err.message, true);
+    return;
+  }
+  running = true;
+  prevSig = lastSentSig = null; stableTicks = 0;
+  $("btnToggle").textContent = "Pausar";
+  $("btnNow").disabled = false;
+  setStatus("Procurando a questão…");
+  timer = setInterval(tick, TICK_MS);
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}   // mantém a tela acesa
+}
+
+function stop() {
+  running = false;
+  clearInterval(timer);
+  video.srcObject?.getTracks().forEach((t) => t.stop());
+  video.srcObject = null;
+  wakeLock?.release().catch(() => {}); wakeLock = null;
+  $("btnToggle").textContent = "Iniciar";
+  $("btnNow").disabled = true;
+  setStatus("Pausado");
+}
+
+$("btnToggle").onclick = () => (running ? stop() : start());
+$("btnNow").onclick = () => { if (running) { lastSentSig = prevSig; read(true); } };
+$("btnSettings").onclick = () => toggleSettings($("settings").classList.contains("hidden"));
+$("btnSaveKey").onclick = () => {
+  store.key = $("key").value.trim();
+  store.model = $("model").value.trim();
+  toggleSettings(false);
+};
+$("btnClearHistory").onclick = () => { store.history = []; renderHistory(); };
+// O iPhone solta a trava de tela ao sair do app; pede de novo ao voltar.
+document.addEventListener("visibilitychange", async () => {
+  if (running && !document.hidden) {
+    try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+  }
+});
+
+renderHistory();
+if (!store.key) toggleSettings(true);
+</script>
+</body>
+</html>
