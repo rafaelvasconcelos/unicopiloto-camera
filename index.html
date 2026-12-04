@@ -62,7 +62,7 @@
 </header>
 
 <section class="card hidden" id="settings">
-  <label for="key">Chave da API da OpenAI (fica salva só neste aparelho)</label>
+  <label for="key">Chave da API da OpenAI, usada só para ler a questão na imagem (fica salva só neste aparelho)</label>
   <input type="password" id="key" placeholder="sk-..." autocomplete="off" autocapitalize="off" spellcheck="false">
   <label for="model" style="margin-top:12px">Modelo</label>
   <input type="text" id="model" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -123,26 +123,7 @@ const CHANGED_FRACTION = 0.03;// acima disso em relação ao último quadro lido
 const STABLE_TICKS = 3;       // amostras paradas seguidas antes de ler (1,5 s)
 const MIN_GAP_MS = 3000;      // intervalo mínimo entre chamadas automáticas
 
-const SYSTEM = `Você é um tutor que ajuda um estudante a resolver questões de estudo.
-A imagem é um quadro da câmera do celular apontada para a tela de um computador. Pode haver reflexos, moiré e distorção; leia com cuidado, inclusive fórmulas, gráficos, tabelas e figuras.
-
-Antes de responder, decida:
-- Se não houver nenhuma questão legível na imagem, responda somente a palavra NADA.
-- Se a mensagem do usuário indicar uma questão já respondida e a imagem mostrar essa mesma questão, responda somente a palavra IGUAL.
-
-Caso contrário, para cada questão visível, responda neste formato:
-
-Questão: <primeiras 10 a 15 palavras do enunciado>
-Resposta: <letra e texto da alternativa correta; em questões abertas, a resposta final>
-Por quê: <explicação curta, de 2 a 5 linhas, com o raciocínio ou as contas essenciais>
-
-Regras:
-- Responda em português do Brasil.
-- Escreva texto simples, sem Markdown e sem LaTeX. Use símbolos Unicode em fórmulas (x², √, ≤, π, →).
-- Se parte da questão estiver cortada, responda o que for possível e diga o que ficou fora do quadro.
-- Se não tiver certeza entre alternativas, diga isso e explique a dúvida.`;
-
-// Usado quando a resposta vem do UNICopiloto: o modelo só lê a questão, não resolve.
+// A OpenAI só lê a questão na imagem; quem responde é sempre o UNICopiloto.
 const TRANSCRIBE = `Você transcreve questões de estudo a partir de uma imagem.
 A imagem é um quadro da câmera do celular apontada para a tela de um computador. Pode haver reflexos, moiré e distorção; leia com cuidado.
 
@@ -291,10 +272,9 @@ function describeError(err) {
 }
 
 const SENTINEL = /^(IGUAL|NADA)\b/i;
-const couldBeSentinel = (t) => t.length < 5 && ["IGUAL", "NADA"].some((s) => s.startsWith(t.toUpperCase()));
 
-// Envia o quadro ao modelo de visão da OpenAI. onText recebe o texto parcial, já sem IGUAL/NADA.
-async function vision(system, hint, dataUrl, onText) {
+// Envia o quadro ao modelo de visão da OpenAI e devolve o texto lido.
+async function vision(system, hint, dataUrl) {
   // A chave fica no aparelho do usuário; por isso a chamada sai direto do navegador.
   const client = new OpenAI({ apiKey: store.key, dangerouslyAllowBrowser: true });
   const stream = await client.chat.completions.create({
@@ -312,19 +292,12 @@ async function vision(system, hint, dataUrl, onText) {
     ],
   });
 
-  let text = "", finish = null, refusal = "", shown = false;
+  let text = "", finish = null, refusal = "";
   for await (const chunk of stream) {
     const choice = chunk.choices?.[0];
     if (!choice) continue;
     if (choice.delta?.refusal) refusal += choice.delta.refusal;
-    if (choice.delta?.content) {
-      text += choice.delta.content;
-      const t = text.trimStart();
-      // Só mostra o texto quando ficar claro que não é IGUAL nem NADA.
-      if (!shown && (couldBeSentinel(t) || SENTINEL.test(t))) continue;
-      shown = true;
-      onText?.(text);
-    }
+    if (choice.delta?.content) text += choice.delta.content;
     if (choice.finish_reason) finish = choice.finish_reason;
   }
   text = text.trim();
@@ -373,11 +346,9 @@ async function read(forced) {
     const dataUrl = grabFrame();
     const hint = !forced && lastQuestion
       ? `Questão já lida:\n${lastQuestion}\n\nSe a imagem mostrar essa mesma questão, responda somente IGUAL.`
-      : relay ? "Transcreva a questão desta imagem." : "Resolva a(s) questão(ões) desta imagem.";
+      : "Transcreva a questão desta imagem.";
 
-    // Com o servidor do Mac, a OpenAI só lê a questão e o UNICopiloto responde.
-    // Sem ele, a OpenAI lê e responde.
-    const seen = await vision(relay ? TRANSCRIBE : SYSTEM, hint, dataUrl, relay ? null : show);
+    const seen = await vision(TRANSCRIBE, hint, dataUrl);
 
     if (seen.refused) { setStatus("O modelo não leu este quadro.", true); return; }
     if (seen.verdict === "NADA") { setStatus("Nenhuma questão legível. Ajuste o enquadramento."); return; }
@@ -385,13 +356,10 @@ async function read(forced) {
     if (!seen.text) return;
 
     lastQuestion = seen.text.slice(0, 300);
-    let result = seen.text;
-    if (relay) {
-      show(`Questão lida:\n${seen.text}\n\nBuscando a resposta nas suas aulas…`);
-      setStatus("Buscando a resposta nas suas aulas…");
-      result = `${await askCopiloto(seen.text)}\n\nQuestão lida:\n${seen.text}`;
-      show(result);
-    }
+    show(`Questão lida:\n${seen.text}\n\nBuscando a resposta nas suas aulas…`);
+    setStatus("Buscando a resposta nas suas aulas…");
+    const result = `${await askCopiloto(seen.text)}\n\nQuestão lida:\n${seen.text}`;
+    show(result);
     store.history = [{ at: Date.now(), text: result }, ...store.history];
     renderHistory();
     setStatus(seen.truncated ? "Leitura cortada por ser longa demais." : "Respondido. Aguardando a questão mudar…");
@@ -444,6 +412,7 @@ function tick() {
 
 async function start() {
   if (running) return;
+  if (!relay) { setStatus("Sem acesso ao UNICopiloto", true); return; }
   if (!store.key) { toggleSettings(true); $("key").focus(); return; }
   if (!navigator.mediaDevices?.getUserMedia) {
     setStatus("A câmera ao vivo exige abrir o app por https://", true);
@@ -488,11 +457,10 @@ $("btnSettings").onclick = () => toggleSettings($("settings").classList.contains
 $("btnSaveKey").onclick = async () => {
   store.key = $("key").value.trim();
   store.model = $("model").value.trim();
-  if (relay) {
-    store.discipline = $("discipline").value;
-    if ($("pin").value.trim() !== store.pin) { store.pin = $("pin").value.trim(); await loadDisciplines(); }
-    if (!store.pin || !$("relayNote").textContent.startsWith("Conectado")) return;   // mantém Ajustes aberto
-  }
+  if (!relay) { toggleSettings(false); return; }
+  store.discipline = $("discipline").value;
+  if ($("pin").value.trim() !== store.pin) { store.pin = $("pin").value.trim(); await loadDisciplines(); }
+  if (!store.pin || !$("relayNote").textContent.startsWith("Conectado")) return;   // mantém Ajustes aberto
   toggleSettings(false);
   if (store.key) start();
 };
@@ -506,7 +474,10 @@ renderHistory();
 applyZoom();
 // Com a chave já salva, abre a câmera sozinho, sem precisar tocar em nada.
 await detectRelay();
-if (store.key && (!relay || store.pin)) start(); else toggleSettings(true);
+if (!relay) {
+  $("answer").textContent = "Este endereço não tem acesso ao UNICopiloto. Abra o app pelo endereço do servidor no Mac, no mesmo Wi‑Fi.";
+  setStatus("Sem acesso ao UNICopiloto", true);
+} else if (store.key && store.pin) start(); else toggleSettings(true);
 </script>
 </body>
 </html>
